@@ -1,0 +1,21 @@
+ESP32 Notifier - GitHub APK Build
+=================================
+
+1. Create a new repository on GitHub.
+2. Extract this ZIP and upload ALL files/folders to the repository root.
+   Important: the .github folder must also be uploaded.
+3. Open the repository -> Actions.
+4. Select "Build Android APK".
+5. Press "Run workflow" -> "Run workflow".
+6. When the build finishes, open that workflow run.
+7. At the bottom under Artifacts, download:
+      ESP32-Notifier-debug-APK
+8. Extract that downloaded artifact ZIP. Inside it is the installable APK.
+
+The workflow also builds automatically whenever code is pushed to main/master.
+
+Build environment:
+- JDK 17
+- Gradle 9.3.1
+- Android Gradle Plugin 9.1.1 (from project)
+- Debug APK (Android debug signing generated automatically)

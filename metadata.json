@@ -1,0 +1,6 @@
+{
+  "name": "ESP32 Notifier",
+  "description": "BLE Notification bridge to forward incoming phone notifications to an ESP32 device.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

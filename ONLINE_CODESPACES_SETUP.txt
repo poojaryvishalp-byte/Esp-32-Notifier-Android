@@ -1,0 +1,13 @@
+ONLINE GITHUB CODESPACES SETUP
+==============================
+1) Open your empty GitHub repository.
+2) Click "Create a codespace".
+3) In Codespaces, upload this ZIP file to the repository root.
+4) Open Terminal and run:
+   unzip -o ESP32_Notifier_GITHUB_CODESPACES_READY.zip
+   rm ESP32_Notifier_GITHUB_CODESPACES_READY.zip
+   git add .
+   git commit -m "Add ESP32 Notifier Android app"
+   git push
+5) Open the repository > Actions > Build Android APK > Run workflow.
+6) After build completes, open the workflow run > Artifacts and download the APK artifact.
