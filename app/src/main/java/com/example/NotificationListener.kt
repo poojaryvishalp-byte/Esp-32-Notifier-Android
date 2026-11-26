@@ -48,16 +48,19 @@ class NotificationListener : NotificationListenerService() {
         return if (bigText.isNotBlank()) bigText else normalText
     }
 
-    private fun isIncomingCall(sbn: StatusBarNotification): Boolean {
-        if (sbn.packageName != "com.google.android.dialer") {
-            return false
-        }
+    private fun sendCallEnded(sbn: StatusBarNotification) {
 
-        val combined = "${getTitle(sbn)} ${getMessage(sbn)}"
-            .lowercase()
+        val payload = JSONObject().apply {
+            put("a", sbn.packageName)
+            put("t", getTitle(sbn).take(MAX_TITLE))
+            put("m", getMessage(sbn).take(MAX_MESSAGE))
+            put("s", 7)
+            put("event", "call_ended")
+        }.toString()
 
-        return combined.contains("incoming") ||
-                sbn.notification.category == Notification.CATEGORY_CALL
+        BleManager.sendNotification(payload)
+
+        Log.d(TAG, "CALL ENDED EVENT SENT: $payload")
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
@@ -74,6 +77,23 @@ class NotificationListener : NotificationListenerService() {
 
         val title = getTitle(item)
         val text = getMessage(item)
+
+        val callText = "$title $text".lowercase()
+
+        // -----------------------------------------
+        // ANSWERED CALL / ACTIVE CALL DETECTED
+        // -----------------------------------------
+
+        if (
+            item.packageName == "com.google.android.dialer" &&
+            callText.contains("ongoing call")
+        ) {
+
+            Log.d(TAG, "Active call detected - clearing incoming screen")
+
+            sendCallEnded(item)
+            return
+        }
 
         if (title.isBlank() && text.isBlank()) return
 
@@ -94,23 +114,20 @@ class NotificationListener : NotificationListenerService() {
 
         val item = sbn ?: return
 
-        // Only handle removal of incoming-call notifications.
-        if (!isIncomingCall(item)) return
+        if (item.packageName != "com.google.android.dialer") {
+            return
+        }
 
-        val title = getTitle(item)
-        val text = getMessage(item)
+        val callText = "${getTitle(item)} ${getMessage(item)}".lowercase()
 
-        // Special event telling ESP32 that the call notification disappeared.
-        val payload = JSONObject().apply {
-            put("a", item.packageName)
-            put("t", title.take(MAX_TITLE))
-            put("m", text.take(MAX_MESSAGE))
-            put("s", 7)
-            put("event", "call_ended")
-        }.toString()
+        if (
+            callText.contains("incoming") ||
+            item.notification.category == Notification.CATEGORY_CALL
+        ) {
 
-        BleManager.sendNotification(payload)
+            Log.d(TAG, "Call notification removed")
 
-        Log.d(TAG, "CALL ENDED: $payload")
+            sendCallEnded(item)
+        }
     }
 }
