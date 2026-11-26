@@ -22,6 +22,44 @@ class NotificationListener : NotificationListenerService() {
         Log.d(TAG, "Notification listener connected")
     }
 
+    private fun getTitle(sbn: StatusBarNotification): String {
+        return sbn.notification.extras
+            ?.getCharSequence(Notification.EXTRA_TITLE)
+            ?.toString()
+            ?.trim()
+            .orEmpty()
+    }
+
+    private fun getMessage(sbn: StatusBarNotification): String {
+        val extras = sbn.notification.extras ?: return ""
+
+        val bigText = extras
+            .getCharSequence(Notification.EXTRA_BIG_TEXT)
+            ?.toString()
+            ?.trim()
+            .orEmpty()
+
+        val normalText = extras
+            .getCharSequence(Notification.EXTRA_TEXT)
+            ?.toString()
+            ?.trim()
+            .orEmpty()
+
+        return if (bigText.isNotBlank()) bigText else normalText
+    }
+
+    private fun isIncomingCall(sbn: StatusBarNotification): Boolean {
+        if (sbn.packageName != "com.google.android.dialer") {
+            return false
+        }
+
+        val combined = "${getTitle(sbn)} ${getMessage(sbn)}"
+            .lowercase()
+
+        return combined.contains("incoming") ||
+                sbn.notification.category == Notification.CATEGORY_CALL
+    }
+
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
 
         val item = sbn ?: return
@@ -30,35 +68,12 @@ class NotificationListener : NotificationListenerService() {
 
         val notification = item.notification ?: return
 
-        // Ignore group summaries only.
-        // Do not ignore ongoing notifications:
-        // incoming-call notifications may be ongoing.
-
         if ((notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0) {
             return
         }
 
-        val extras = notification.extras ?: return
-
-        val title = extras
-            .getCharSequence(Notification.EXTRA_TITLE)
-            ?.toString()
-            .orEmpty()
-            .trim()
-
-        val bigText = extras
-            .getCharSequence(Notification.EXTRA_BIG_TEXT)
-            ?.toString()
-            .orEmpty()
-            .trim()
-
-        val normalText = extras
-            .getCharSequence(Notification.EXTRA_TEXT)
-            ?.toString()
-            .orEmpty()
-            .trim()
-
-        val text = if (bigText.isNotBlank()) bigText else normalText
+        val title = getTitle(item)
+        val text = getMessage(item)
 
         if (title.isBlank() && text.isBlank()) return
 
@@ -73,5 +88,29 @@ class NotificationListener : NotificationListenerService() {
         BleManager.sendNotification(payload)
 
         Log.d(TAG, "TX: $payload")
+    }
+
+    override fun onNotificationRemoved(sbn: StatusBarNotification?) {
+
+        val item = sbn ?: return
+
+        // Only handle removal of incoming-call notifications.
+        if (!isIncomingCall(item)) return
+
+        val title = getTitle(item)
+        val text = getMessage(item)
+
+        // Special event telling ESP32 that the call notification disappeared.
+        val payload = JSONObject().apply {
+            put("a", item.packageName)
+            put("t", title.take(MAX_TITLE))
+            put("m", text.take(MAX_MESSAGE))
+            put("s", 7)
+            put("event", "call_ended")
+        }.toString()
+
+        BleManager.sendNotification(payload)
+
+        Log.d(TAG, "CALL ENDED: $payload")
     }
 }
