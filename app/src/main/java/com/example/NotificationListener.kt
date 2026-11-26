@@ -13,6 +13,9 @@ class NotificationListener : NotificationListenerService() {
         private const val TAG = "NotificationListener"
         private const val MAX_TITLE = 72
         private const val MAX_MESSAGE = 120
+
+        private const val MAPS_PACKAGE = "com.google.android.apps.maps"
+        private const val DIALER_PACKAGE = "com.google.android.dialer"
     }
 
     override fun onListenerConnected() {
@@ -49,7 +52,6 @@ class NotificationListener : NotificationListenerService() {
     }
 
     private fun sendCallEnded(sbn: StatusBarNotification) {
-
         val payload = JSONObject().apply {
             put("a", sbn.packageName)
             put("t", getTitle(sbn).take(MAX_TITLE))
@@ -59,8 +61,17 @@ class NotificationListener : NotificationListenerService() {
         }.toString()
 
         BleManager.sendNotification(payload)
-
         Log.d(TAG, "CALL ENDED EVENT SENT: $payload")
+    }
+
+    private fun sendNavigationEnded() {
+        val payload = JSONObject().apply {
+            put("a", MAPS_PACKAGE)
+            put("event", "navigation_ended")
+        }.toString()
+
+        BleManager.sendNotification(payload)
+        Log.d(TAG, "MAPS NAVIGATION ENDED EVENT SENT: $payload")
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
@@ -80,17 +91,12 @@ class NotificationListener : NotificationListenerService() {
 
         val callText = "$title $text".lowercase()
 
-        // -----------------------------------------
         // ANSWERED CALL / ACTIVE CALL DETECTED
-        // -----------------------------------------
-
         if (
-            item.packageName == "com.google.android.dialer" &&
+            item.packageName == DIALER_PACKAGE &&
             callText.contains("ongoing call")
         ) {
-
             Log.d(TAG, "Active call detected - clearing incoming screen")
-
             sendCallEnded(item)
             return
         }
@@ -114,7 +120,15 @@ class NotificationListener : NotificationListenerService() {
 
         val item = sbn ?: return
 
-        if (item.packageName != "com.google.android.dialer") {
+        // GOOGLE MAPS NAVIGATION ENDED
+        if (item.packageName == MAPS_PACKAGE) {
+            Log.d(TAG, "Google Maps notification removed")
+            sendNavigationEnded()
+            return
+        }
+
+        // CALL NOTIFICATION REMOVED
+        if (item.packageName != DIALER_PACKAGE) {
             return
         }
 
@@ -124,9 +138,7 @@ class NotificationListener : NotificationListenerService() {
             callText.contains("incoming") ||
             item.notification.category == Notification.CATEGORY_CALL
         ) {
-
             Log.d(TAG, "Call notification removed")
-
             sendCallEnded(item)
         }
     }
