@@ -1,7 +1,7 @@
+
 package com.example
 
 import android.Manifest
-import android.annotation.SuppressLint
 import android.app.Application
 import android.content.ComponentName
 import android.content.Context
@@ -69,8 +69,8 @@ object DiagnosticTracker {
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        
-        // Initialize BleManager with Application Context on app start
+
+        // Initialize BLE manager
         BleManager.initialize(applicationContext)
 
         enableEdgeToEdge()
@@ -91,26 +91,47 @@ class MainActivity : ComponentActivity() {
 }
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
+
     private val _notificationAccessGranted = MutableStateFlow(false)
-    val notificationAccessGranted: StateFlow<Boolean> = _notificationAccessGranted.asStateFlow()
+    val notificationAccessGranted: StateFlow<Boolean> =
+        _notificationAccessGranted.asStateFlow()
 
     private val _bluetoothPermissionGranted = MutableStateFlow(false)
-    val bluetoothPermissionGranted: StateFlow<Boolean> = _bluetoothPermissionGranted.asStateFlow()
+    val bluetoothPermissionGranted: StateFlow<Boolean> =
+        _bluetoothPermissionGranted.asStateFlow()
 
     val isConnected: StateFlow<Boolean> = BleManager.isConnected
     val lastPayload: StateFlow<String?> = DiagnosticTracker.lastPayload
 
     fun refreshStatuses() {
         val context = getApplication<Application>()
+
         val hasNotificationAccess = checkNotificationAccess(context)
         val hasBluetoothPerm = checkBluetoothPermission(context)
 
         _notificationAccessGranted.value = hasNotificationAccess
         _bluetoothPermissionGranted.value = hasBluetoothPerm
 
-        // Auto-connect if all conditions are met
-        if (hasNotificationAccess && hasBluetoothPerm) {
-            BleManager.connectIfNeeded()
+        // Start background BLE connection service
+        if (hasBluetoothPerm) {
+            try {
+                val serviceIntent = Intent(
+                    context,
+                    BleConnectionService::class.java
+                )
+
+                ContextCompat.startForegroundService(
+                    context,
+                    serviceIntent
+                )
+
+            } catch (e: Exception) {
+                android.util.Log.e(
+                    "MainViewModel",
+                    "Unable to start BLE background service",
+                    e
+                )
+            }
         }
     }
 }
@@ -135,19 +156,17 @@ fun ESP32NotifierScreen(
         viewModel.refreshStatuses()
     }
 
-    // Refresh statuses on resume and attempt BLE connection
+    // Refresh statuses when app returns to foreground.
+    // The background service handles BLE connection monitoring.
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 viewModel.refreshStatuses()
-                // Re-trigger initialize to guarantee registration on resume
-                BleManager.initialize(context)
-                if (checkNotificationAccess(context) && checkBluetoothPermission(context)) {
-                    BleManager.connectIfNeeded()
-                }
             }
         }
+
         lifecycleOwner.lifecycle.addObserver(observer)
+
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
         }
@@ -161,24 +180,23 @@ fun ESP32NotifierScreen(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(24.dp)
     ) {
-        // App Header Unit
         Spacer(modifier = Modifier.height(12.dp))
         HeaderSection(isConnected = isConnected)
 
-        // Status Panel Card
         StatusPanel(
             notificationAccessGranted = notificationAccessGranted,
             bluetoothPermissionGranted = bluetoothPermissionGranted,
             isConnected = isConnected
         )
 
-        // Actions Panel Card
         ActionsPanel(
             notificationAccessGranted = notificationAccessGranted,
             bluetoothPermissionGranted = bluetoothPermissionGranted,
             onOpenSettings = {
                 try {
-                    context.startActivity(Intent("android.settings.ACTION_NOTIFICATION_LISTENER_SETTINGS"))
+                    context.startActivity(
+                        Intent("android.settings.ACTION_NOTIFICATION_LISTENER_SETTINGS")
+                    )
                 } catch (e: Exception) {
                     context.startActivity(Intent(Settings.ACTION_SETTINGS))
                 }
@@ -198,15 +216,16 @@ fun ESP32NotifierScreen(
                 }
             },
             onTestNotification = {
-                val payload = "{\"a\":\"com.example.test\",\"t\":\"ESP32 Test\",\"m\":\"Phone notification bridge is working\",\"s\":7}"
+                val payload =
+                    "{\"a\":\"com.example.test\",\"t\":\"ESP32 Test\",\"m\":\"Phone notification bridge is working\",\"s\":7}"
+
                 DiagnosticTracker.updatePayload(payload)
                 BleManager.sendNotification(payload)
             }
         )
 
-        // Diagnostic Console Bridge Logs
         ActiveConsoleLogSection(lastPayload = lastPayload)
-        
+
         Spacer(modifier = Modifier.height(16.dp))
     }
 }
@@ -220,7 +239,6 @@ fun HeaderSection(isConnected: Boolean) {
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(16.dp)
     ) {
-        // Rounded-2xl container for icon (representing rounded-2xl in design)
         Box(
             modifier = Modifier
                 .size(48.dp)
@@ -235,7 +253,7 @@ fun HeaderSection(isConnected: Boolean) {
                 modifier = Modifier.size(24.dp)
             )
         }
-        
+
         Column(modifier = Modifier.weight(1f)) {
             Text(
                 text = "ESP32 Notifier",
@@ -272,7 +290,6 @@ fun StatusPanel(
             modifier = Modifier.padding(24.dp),
             verticalArrangement = Arrangement.spacedBy(24.dp)
         ) {
-            // Row 1: Notification Access
             StatusRow(
                 title = "Notification Access",
                 subtitle = if (notificationAccessGranted) "Service operational" else "Needs authorization",
@@ -280,9 +297,10 @@ fun StatusPanel(
                 testTag = "status_row_notification_access"
             )
 
-            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f))
+            HorizontalDivider(
+                color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f)
+            )
 
-            // Row 2: Bluetooth Permissions
             StatusRow(
                 title = "Bluetooth Authorization",
                 subtitle = if (bluetoothPermissionGranted) "Scan & connection enabled" else "Permissions required",
@@ -290,9 +308,10 @@ fun StatusPanel(
                 testTag = "status_row_bluetooth_permission"
             )
 
-            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f))
+            HorizontalDivider(
+                color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f)
+            )
 
-            // Row 3: ESP32 Connection Status
             StatusRow(
                 title = "ESP32 BLE Connection",
                 subtitle = if (isConnected) "Active link to 'ESP32-Notifier'" else "Searching or idle background service",
@@ -322,7 +341,6 @@ fun StatusRow(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            // Circular status icon container
             Box(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
@@ -339,37 +357,36 @@ fun StatusRow(
                         Icons.Default.LocationOn
                     },
                     contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary, // #D0BCFF
+                    tint = MaterialTheme.colorScheme.primary,
                     modifier = Modifier.size(20.dp)
                 )
             }
 
             Column {
-                // Outer subtitle category label on top
                 Text(
-                    text = if (title.contains("Access")) "SERVICE STATUS" 
-                           else if (title.contains("Bluetooth") || title.contains("Authorization")) "SYSTEM PERMISSION"
-                           else "BLE PERIPHERAL",
+                    text = if (title.contains("Access")) "SERVICE STATUS"
+                    else if (title.contains("Bluetooth") || title.contains("Authorization")) "SYSTEM PERMISSION"
+                    else "BLE PERIPHERAL",
                     fontSize = 10.sp,
                     fontWeight = FontWeight.Bold,
                     letterSpacing = 1.sp,
-                    color = MaterialTheme.colorScheme.primary // #D0BCFF
+                    color = MaterialTheme.colorScheme.primary
                 )
+
                 Spacer(modifier = Modifier.height(2.dp))
-                // Title
+
                 Text(
                     text = title,
                     fontSize = 16.sp,
                     fontWeight = FontWeight.Medium,
-                    color = MaterialTheme.colorScheme.onSurface // #E6E1E5
+                    color = MaterialTheme.colorScheme.onSurface
                 )
             }
         }
 
-        // Elegant custom pill badge with thin outline
         val badgeBg = if (isOk) Color(0xFF1A3D1A) else Color(0xFF3B1F1F)
         val badgeText = if (isOk) Color(0xFFB4E2B4) else Color(0xFFF2B8B8)
-        
+
         Box(
             modifier = Modifier
                 .clip(RoundedCornerShape(50))
@@ -400,7 +417,6 @@ fun ActionsPanel(
             .testTag("actions_panel"),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // Button 1: Grant Bluetooth Permission
         if (!bluetoothPermissionGranted) {
             Button(
                 onClick = onRequestBluetooth,
@@ -410,8 +426,8 @@ fun ActionsPanel(
                     .testTag("grant_bluetooth_permission_button"),
                 shape = CircleShape,
                 colors = ButtonDefaults.buttonColors(
-                    containerColor = MaterialTheme.colorScheme.primary,      // #D0BCFF
-                    contentColor = MaterialTheme.colorScheme.onPrimary      // #381E72
+                    containerColor = MaterialTheme.colorScheme.primary,
+                    contentColor = MaterialTheme.colorScheme.onPrimary
                 )
             ) {
                 Icon(
@@ -428,14 +444,17 @@ fun ActionsPanel(
             }
         } else {
             OutlinedButton(
-                onClick = { /* Already active, no action */ },
+                onClick = { },
                 enabled = false,
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(56.dp)
                     .testTag("bluetooth_authorized_button_disabled"),
                 shape = CircleShape,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.4f)),
+                border = BorderStroke(
+                    1.dp,
+                    MaterialTheme.colorScheme.outline.copy(alpha = 0.4f)
+                ),
                 colors = ButtonDefaults.outlinedButtonColors(
                     containerColor = Color.Transparent,
                     contentColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.6f)
@@ -476,7 +495,6 @@ fun ActionsPanel(
             )
         }
 
-        // Button 2: Open settings
         OutlinedButton(
             onClick = onOpenSettings,
             modifier = Modifier
@@ -497,7 +515,8 @@ fun ActionsPanel(
             )
             Spacer(modifier = Modifier.width(10.dp))
             Text(
-                text = if (notificationAccessGranted) "SYSTEM ACCESS ACTIVE" else "OPEN NOTIFICATION SETTINGS",
+                text = if (notificationAccessGranted) "SYSTEM ACCESS ACTIVE"
+                else "OPEN NOTIFICATION SETTINGS",
                 fontSize = 14.sp,
                 fontWeight = FontWeight.Bold
             )
@@ -508,7 +527,7 @@ fun ActionsPanel(
 @Composable
 fun ActiveConsoleLogSection(lastPayload: String?) {
     val outlineColor = MaterialTheme.colorScheme.outline
-    
+
     Box(
         modifier = Modifier
             .fillMaxWidth()
@@ -518,6 +537,7 @@ fun ActiveConsoleLogSection(lastPayload: String?) {
             .drawBehind {
                 val strokeWidth = 1.dp.toPx()
                 val pathEffect = PathEffect.dashPathEffect(floatArrayOf(12f, 12f), 0f)
+
                 drawRoundRect(
                     color = outlineColor,
                     style = Stroke(width = strokeWidth, pathEffect = pathEffect),
@@ -542,11 +562,15 @@ fun ActiveConsoleLogSection(lastPayload: String?) {
                     letterSpacing = 1.5.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+
                 Box(
                     modifier = Modifier
                         .size(8.dp)
                         .clip(CircleShape)
-                        .background(if (lastPayload != null) Color(0xFF34D399) else Color(0xFFD0BCFF).copy(alpha = 0.3f))
+                        .background(
+                            if (lastPayload != null) Color(0xFF34D399)
+                            else Color(0xFFD0BCFF).copy(alpha = 0.3f)
+                        )
                 )
             }
 
@@ -554,7 +578,7 @@ fun ActiveConsoleLogSection(lastPayload: String?) {
                 targetState = lastPayload,
                 transitionSpec = {
                     slideInVertically { height -> height } + fadeIn() togetherWith
-                            slideOutVertically { height -> -height } + fadeOut()
+                        slideOutVertically { height -> -height } + fadeOut()
                 },
                 label = "console_text"
             ) { targetPayload ->
@@ -574,6 +598,7 @@ fun ActiveConsoleLogSection(lastPayload: String?) {
                                 color = Color(0xFFB4E2B4),
                                 fontWeight = FontWeight.Bold
                             )
+
                             Text(
                                 text = targetPayload,
                                 fontSize = 11.sp,
@@ -585,7 +610,6 @@ fun ActiveConsoleLogSection(lastPayload: String?) {
                             )
                         }
                     } else {
-                        // Mimic multiple rows of historical log as specified in Design HTML
                         Column(
                             verticalArrangement = Arrangement.spacedBy(4.dp),
                             modifier = Modifier.fillMaxWidth()
@@ -604,6 +628,7 @@ fun ActiveConsoleLogSection(lastPayload: String?) {
                                     color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.4f)
                                 )
                             }
+
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Text(
                                     text = "[TX]",
@@ -620,7 +645,7 @@ fun ActiveConsoleLogSection(lastPayload: String?) {
                             }
                         }
                     }
-                    
+
                     Text(
                         text = "_ awaiting next trigger",
                         fontSize = 11.sp,
@@ -637,24 +662,40 @@ fun ActiveConsoleLogSection(lastPayload: String?) {
 // System Checker Helpers
 private fun checkNotificationAccess(context: Context): Boolean {
     val pkgName = context.packageName
-    val flat = Settings.Secure.getString(context.contentResolver, "enabled_notification_listeners")
+    val flat = Settings.Secure.getString(
+        context.contentResolver,
+        "enabled_notification_listeners"
+    )
+
     if (!flat.isNullOrEmpty()) {
         val names = flat.split(":")
+
         for (name in names) {
             val cn = ComponentName.unflattenFromString(name)
+
             if (cn != null && cn.packageName == pkgName) {
                 return true
             }
         }
     }
+
     return false
 }
 
 private fun checkBluetoothPermission(context: Context): Boolean {
     return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-        ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_SCAN) == PackageManager.PERMISSION_GRANTED &&
-        ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+        ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.BLUETOOTH_SCAN
+        ) == PackageManager.PERMISSION_GRANTED &&
+        ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.BLUETOOTH_CONNECT
+        ) == PackageManager.PERMISSION_GRANTED
     } else {
-        ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.ACCESS_FINE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
     }
 }
