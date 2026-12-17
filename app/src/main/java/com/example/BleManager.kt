@@ -1,268 +1,149 @@
 package com.example
 
 import android.annotation.SuppressLint
-import android.bluetooth.BluetoothDevice
-import android.bluetooth.BluetoothGatt
-import android.bluetooth.BluetoothGattCallback
-import android.bluetooth.BluetoothGattCharacteristic
-import android.bluetooth.BluetoothManager
-import android.bluetooth.BluetoothProfile
-import android.bluetooth.le.ScanCallback
-import android.bluetooth.le.ScanResult
-import android.bluetooth.le.ScanSettings
+import android.bluetooth.*
+import android.bluetooth.le.*
 import android.content.Context
-import android.os.Build
-import android.os.Handler
-import android.os.Looper
+import android.os.*
 import android.util.Log
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import java.util.ArrayDeque
 import java.util.UUID
+import java.util.ArrayDeque
 
 @SuppressLint("MissingPermission")
 object BleManager {
-    private const val TAG = "BleManager"
-    private const val DEVICE_NAME = "ESP32-Notifier"
-    private const val SCAN_TIMEOUT_MS = 20_000L
-    private const val RECONNECT_DELAY_MS = 5_000L
-
-    private val SERVICE_UUID = UUID.fromString("12345678-1234-1234-1234-123456789abc")
-    private val CHAR_UUID = UUID.fromString("abcd1234-ab12-cd34-ef56-abcdef123456")
-
-    private var appContext: Context? = null
-    private var bluetoothGatt: BluetoothGatt? = null
-    private var writableCharacteristic: BluetoothGattCharacteristic? = null
-    private var isScanning = false
+    private val service = UUID.fromString("12345678-1234-1234-1234-123456789abc")
+    private val characteristic = UUID.fromString("abcd1234-ab12-cd34-ef56-abcdef123456")
     private val handler = Handler(Looper.getMainLooper())
-    private val pendingMessages = ArrayDeque<String>()
-
+    private var context: Context? = null
+    private var scanning = false
+    private class Link(val name: String) {
+        var gatt: BluetoothGatt? = null
+        var ch: BluetoothGattCharacteristic? = null
+        var ready = false
+        var mtu = 23
+        var busy = false
+        val queue = ArrayDeque<String>()
+    }
+    private val bike = Link("ESP32-Notifier")
+    private val dock = Link("ESP32-DeskDock")
+    private val links = listOf(bike, dock)
     private val _isConnected = MutableStateFlow(false)
     val isConnected: StateFlow<Boolean> = _isConnected.asStateFlow()
-
-    private val reconnectRunnable = Runnable { connectIfNeeded() }
-
+    private val _bikeConnected = MutableStateFlow(false)
+    val bikeConnected = _bikeConnected.asStateFlow()
+    private val _dockConnected = MutableStateFlow(false)
+    val dockConnected = _dockConnected.asStateFlow()
+    private var latestBattery: String? = null
+    private fun publish() {
+        _bikeConnected.value = bike.ready
+        _dockConnected.value = dock.ready
+        _isConnected.value = bike.ready || dock.ready
+    }
+    fun initialize(context: Context) { this.context = context.applicationContext }
+    private fun adapter() = (context?.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
+    private val stopTimer = Runnable { stopScan() }
     private val scanCallback = object : ScanCallback() {
-        override fun onScanResult(callbackType: Int, result: ScanResult?) {
-            val scanResult = result ?: return
-            val device = scanResult.device
-            val name = try {
-                device.name ?: scanResult.scanRecord?.deviceName
-            } catch (_: SecurityException) {
-                scanResult.scanRecord?.deviceName
-            }
-
-            val advertisesTargetService = scanResult.scanRecord
-                ?.serviceUuids
-                ?.any { it.uuid == SERVICE_UUID } == true
-
-            if (name == DEVICE_NAME || advertisesTargetService) {
-                Log.d(TAG, "Target found: name=$name address=${device.address}")
-                stopScan()
-                connectToDevice(device)
+        override fun onScanResult(type: Int, result: ScanResult) {
+            handler.post {
+                val name = result.scanRecord?.deviceName ?: runCatching { result.device.name }.getOrNull()
+                val link = links.firstOrNull { it.name == name && it.gatt == null } ?: return@post
+                connect(link, result.device)
+                if (links.all { it.gatt != null }) stopScan()
             }
         }
-
-        override fun onScanFailed(errorCode: Int) {
-            Log.e(TAG, "BLE scan failed: $errorCode")
-            isScanning = false
-            scheduleReconnect()
-        }
+        override fun onScanFailed(errorCode: Int) { handler.post { stopScan() } }
     }
-
-    private val gattCallback = object : BluetoothGattCallback() {
-        override fun onConnectionStateChange(gatt: BluetoothGatt?, status: Int, newState: Int) {
-            if (gatt == null) return
-
-            if (status != BluetoothGatt.GATT_SUCCESS) {
-                Log.e(TAG, "GATT error status=$status newState=$newState")
-                resetState(reconnect = true)
-                return
-            }
-
-            when (newState) {
-                BluetoothProfile.STATE_CONNECTED -> {
-                    Log.d(TAG, "GATT connected; discovering services")
-                    gatt.discoverServices()
-                }
-                BluetoothProfile.STATE_DISCONNECTED -> {
-                    Log.d(TAG, "GATT disconnected")
-                    resetState(reconnect = true)
-                }
-            }
-        }
-
-        override fun onServicesDiscovered(gatt: BluetoothGatt?, status: Int) {
-            if (gatt == null || status != BluetoothGatt.GATT_SUCCESS) {
-                Log.e(TAG, "Service discovery failed: $status")
-                resetState(reconnect = true)
-                return
-            }
-
-            val characteristic = gatt.getService(SERVICE_UUID)?.getCharacteristic(CHAR_UUID)
-            if (characteristic == null) {
-                Log.e(TAG, "Notifier characteristic not found")
-                resetState(reconnect = true)
-                return
-            }
-
-            writableCharacteristic = characteristic
-            _isConnected.value = true
-            handler.removeCallbacks(reconnectRunnable)
-            Log.d(TAG, "ESP32 notifier ready")
-
-            // MTU improvement is optional; connection remains usable if request fails.
-            try { gatt.requestMtu(247) } catch (_: Exception) { }
-            flushPending()
-        }
-
-        override fun onMtuChanged(gatt: BluetoothGatt?, mtu: Int, status: Int) {
-            Log.d(TAG, "MTU=$mtu status=$status")
-        }
-    }
-
-    fun initialize(context: Context) {
-        appContext = context.applicationContext
-    }
-
-    fun connectIfNeeded() {
-        val context = appContext ?: return
-        if (_isConnected.value || isScanning) return
-        if (!hasPermissions(context)) return
-
-        val manager = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager ?: return
-        val adapter = manager.adapter ?: return
-        if (!adapter.isEnabled) return
-        val scanner = adapter.bluetoothLeScanner ?: return
-
-        handler.removeCallbacks(reconnectRunnable)
-        isScanning = true
-        Log.d(TAG, "Scanning for $DEVICE_NAME or $SERVICE_UUID")
-
-        val settings = ScanSettings.Builder()
-            .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
-            .build()
-
+    fun connectIfNeeded() { handler.post {
+        val ctx = context ?: return@post
+        val permissions = if (Build.VERSION.SDK_INT >= 31) arrayOf(android.Manifest.permission.BLUETOOTH_SCAN, android.Manifest.permission.BLUETOOTH_CONNECT) else arrayOf(android.Manifest.permission.ACCESS_FINE_LOCATION)
+        if (permissions.any { ctx.checkSelfPermission(it) != android.content.pm.PackageManager.PERMISSION_GRANTED }) return@post
+        if (scanning || links.all { it.gatt != null }) return@post
         try {
-            // Unfiltered scan is intentional: some ESP32 firmware advertises the name
-            // but does not put the custom service UUID in the advertisement packet.
-            scanner.startScan(null, settings, scanCallback)
-            handler.postDelayed({
-                if (isScanning) {
-                    stopScan()
-                    scheduleReconnect()
-                }
-            }, SCAN_TIMEOUT_MS)
-        } catch (e: Exception) {
-            Log.e(TAG, "Unable to start BLE scan", e)
-            isScanning = false
-            scheduleReconnect()
-        }
-    }
-
-    fun reconnectNow() {
-        resetState(reconnect = false)
-        connectIfNeeded()
-    }
-
+            val scanner = adapter()?.bluetoothLeScanner ?: return@post
+            scanner.startScan(null, ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build(), scanCallback)
+            scanning = true
+            handler.postDelayed(stopTimer, 20000)
+        } catch (e: Exception) { Log.e("BleManager", "Scan failed", e) }
+    } }
     private fun stopScan() {
-        val context = appContext ?: return
-        val manager = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
-        val adapter = manager?.adapter
-        if (isScanning && adapter?.isEnabled == true) {
-            try { adapter.bluetoothLeScanner?.stopScan(scanCallback) } catch (_: Exception) { }
-        }
-        isScanning = false
+        handler.removeCallbacks(stopTimer)
+        if (scanning) runCatching { adapter()?.bluetoothLeScanner?.stopScan(scanCallback) }
+        scanning = false
     }
-
-    private fun connectToDevice(device: BluetoothDevice) {
-        val context = appContext ?: return
-        closeGatt()
+    private fun close(link: Link) {
+        val g = link.gatt
+        link.gatt = null; link.ch = null; link.ready = false; link.busy = false; link.mtu = 23
+        if (link === dock) link.queue.clear()
+        runCatching { g?.close() }; publish()
+    }
+    fun reconnectNow() { handler.post { stopScan(); links.forEach { close(it) }; connectIfNeeded() } }
+    private fun connect(link: Link, device: BluetoothDevice) {
+        val ctx = context ?: return
         try {
-            bluetoothGatt = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
-            } else {
-                @Suppress("DEPRECATION")
-                device.connectGatt(context, false, gattCallback)
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "GATT connect failed", e)
-            resetState(reconnect = true)
+            val g = device.connectGatt(ctx, false, callback(link), BluetoothDevice.TRANSPORT_LE)
+            link.gatt = g
+            handler.postDelayed({ if (link.gatt === g && !link.ready) close(link) }, 20000)
+        } catch (e: Exception) { close(link) }
+    }
+    private fun callback(link: Link) = object : BluetoothGattCallback() {
+        override fun onConnectionStateChange(g: BluetoothGatt, status: Int, state: Int) { handler.post {
+            if (link.gatt !== g) return@post
+            if (status != BluetoothGatt.GATT_SUCCESS || state == BluetoothProfile.STATE_DISCONNECTED) close(link)
+            else if (state == BluetoothProfile.STATE_CONNECTED && !g.discoverServices()) close(link)
+        } }
+        override fun onServicesDiscovered(g: BluetoothGatt, status: Int) { handler.post {
+            if (link.gatt !== g) return@post
+            link.ch = g.getService(service)?.getCharacteristic(characteristic)
+            if (status != BluetoothGatt.GATT_SUCCESS || link.ch == null) { close(link); return@post }
+            if (!runCatching { g.requestMtu(247) }.getOrDefault(false)) ready(link)
+        } }
+        override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) { handler.post {
+            if (link.gatt !== g) return@post
+            if (status == BluetoothGatt.GATT_SUCCESS) link.mtu = mtu
+            ready(link)
+        } }
+        override fun onCharacteristicWrite(g: BluetoothGatt, ch: BluetoothGattCharacteristic, status: Int) { handler.post {
+            if (link.gatt !== g) return@post
+            link.busy = false
+            if (status == BluetoothGatt.GATT_SUCCESS && link.queue.isNotEmpty()) link.queue.removeFirst()
+            else if (status != BluetoothGatt.GATT_SUCCESS) { close(link); return@post }
+            pump(link)
+        } }
+    }
+    private fun ready(link: Link) {
+        if (link.ready) return
+        link.ready = true; publish()
+        if (link === dock) latestBattery?.let { enqueue(link, it) }
+        pump(link)
+    }
+    fun sendNotification(json: String) { handler.post { enqueue(bike, json); connectIfNeeded() } }
+    fun sendBattery(json: String) { handler.post {
+        latestBattery = json
+        if (dock.ready) {
+            // Keep the in-flight write, but replace older waiting battery samples.
+            while (dock.queue.size > (if (dock.busy) 1 else 0)) dock.queue.removeLast()
+            enqueue(dock, json)
         }
+    } }
+    private fun enqueue(link: Link, json: String) {
+        if (link.queue.size >= 10) { if (link.busy) return else link.queue.removeFirst() }
+        link.queue.addLast(json); pump(link)
     }
-
-    private fun closeGatt() {
-        try { bluetoothGatt?.close() } catch (_: Exception) { }
-        bluetoothGatt = null
-        writableCharacteristic = null
-        _isConnected.value = false
-    }
-
-    private fun resetState(reconnect: Boolean) {
-        stopScan()
-        closeGatt()
-        if (reconnect) scheduleReconnect()
-    }
-
-    private fun scheduleReconnect() {
-        handler.removeCallbacks(reconnectRunnable)
-        handler.postDelayed(reconnectRunnable, RECONNECT_DELAY_MS)
-    }
-
-    fun sendNotification(json: String) {
-        if (!write(json)) {
-            if (pendingMessages.size >= 10) pendingMessages.removeFirst()
-            pendingMessages.addLast(json)
-            connectIfNeeded()
-        }
-    }
-
-    private fun flushPending() {
-        if (!_isConnected.value) return
-        var delay = 0L
-        while (pendingMessages.isNotEmpty()) {
-            val message = pendingMessages.removeFirst()
-            handler.postDelayed({ write(message) }, delay)
-            delay += 120L
-        }
-    }
-
-    private fun write(json: String): Boolean {
-        val gatt = bluetoothGatt ?: return false
-        val characteristic = writableCharacteristic ?: return false
-        if (!_isConnected.value) return false
-
-        val bytes = json.toByteArray(Charsets.UTF_8)
-        return try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                val result = gatt.writeCharacteristic(
-                    characteristic,
-                    bytes,
-                    BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
-                )
-                result == android.bluetooth.BluetoothStatusCodes.SUCCESS
-            } else {
-                @Suppress("DEPRECATION")
-                characteristic.value = bytes
-                @Suppress("DEPRECATION")
-                characteristic.writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
-                @Suppress("DEPRECATION")
-                gatt.writeCharacteristic(characteristic)
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "BLE write failed", e)
-            resetState(reconnect = true)
-            false
-        }
-    }
-
-    private fun hasPermissions(context: Context): Boolean {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            context.checkSelfPermission(android.Manifest.permission.BLUETOOTH_SCAN) == android.content.pm.PackageManager.PERMISSION_GRANTED &&
-                context.checkSelfPermission(android.Manifest.permission.BLUETOOTH_CONNECT) == android.content.pm.PackageManager.PERMISSION_GRANTED
-        } else {
-            context.checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION) == android.content.pm.PackageManager.PERMISSION_GRANTED
-        }
+    private fun pump(link: Link) {
+        val g = link.gatt ?: return
+        val ch = link.ch ?: return
+        if (!link.ready || link.busy || link.queue.isEmpty()) return
+        val bytes = link.queue.first.toByteArray(Charsets.UTF_8)
+        if (bytes.size > link.mtu - 3) { Log.w("BleManager", "Payload exceeds negotiated MTU"); link.queue.removeFirst(); pump(link); return }
+        val ok = try {
+            if (Build.VERSION.SDK_INT >= 33) g.writeCharacteristic(ch, bytes, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE) == BluetoothStatusCodes.SUCCESS
+            else { @Suppress("DEPRECATION") ch.value = bytes; ch.writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE; @Suppress("DEPRECATION") g.writeCharacteristic(ch) }
+        } catch (e: Exception) { false }
+        if (ok) {
+            link.busy = true
+        } else handler.postDelayed({ if (link.gatt === g) pump(link) }, 200)
     }
 }
