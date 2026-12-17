@@ -1,4 +1,3 @@
-
 package com.example
 
 import android.Manifest
@@ -148,6 +147,8 @@ fun ESP32NotifierScreen(
     val bluetoothPermissionGranted by viewModel.bluetoothPermissionGranted.collectAsStateWithLifecycle()
     val isConnected by viewModel.isConnected.collectAsStateWithLifecycle()
     val lastPayload by viewModel.lastPayload.collectAsStateWithLifecycle()
+    val bikeConnected by BleManager.bikeConnected.collectAsStateWithLifecycle()
+    val dockConnected by BleManager.dockConnected.collectAsStateWithLifecycle()
 
     // Handle Bluetooth Permission Request Result
     val bluetoothPermissionLauncher = rememberLauncherForActivityResult(
@@ -182,6 +183,8 @@ fun ESP32NotifierScreen(
     ) {
         Spacer(modifier = Modifier.height(12.dp))
         HeaderSection(isConnected = isConnected)
+        Text("Bike display: " + if (bikeConnected) "Connected" else "Disconnected")
+        Text("Desk dock: " + if (dockConnected) "Connected" else "Disconnected")
 
         StatusPanel(
             notificationAccessGranted = notificationAccessGranted,
@@ -314,7 +317,7 @@ fun StatusPanel(
 
             StatusRow(
                 title = "ESP32 BLE Connection",
-                subtitle = if (isConnected) "Active link to 'ESP32-Notifier'" else "Searching or idle background service",
+                subtitle = if (isConnected) "At least one ESP32 connected" else "Searching or idle background service",
                 isOk = isConnected,
                 testTag = "status_row_esp32_connection"
             )
