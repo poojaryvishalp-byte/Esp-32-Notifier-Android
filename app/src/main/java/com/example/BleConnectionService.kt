@@ -1,156 +1,61 @@
-
 package com.example
 
-import android.app.Notification
-import android.app.NotificationChannel
-import android.app.NotificationManager
-import android.app.PendingIntent
-import android.app.Service
-import android.content.Intent
+import android.app.*
+import android.content.*
 import android.content.pm.ServiceInfo
-import android.os.Build
-import android.os.Handler
-import android.os.IBinder
-import android.os.Looper
+import android.os.*
 import android.util.Log
+import org.json.JSONObject
 
 class BleConnectionService : Service() {
-
-    companion object {
-        private const val TAG = "BleConnectionService"
-        private const val CHANNEL_ID = "esp32_ble_connection"
-        private const val NOTIFICATION_ID = 1001
-        private const val CHECK_INTERVAL = 5000L
-    }
-
     private val handler = Handler(Looper.getMainLooper())
     private var running = false
-
-    private val connectionMonitor = object : Runnable {
+    private var registered = false
+    private val batteryReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action == Intent.ACTION_BATTERY_CHANGED) sendBattery(intent)
+        }
+    }
+    private fun sendBattery(intent: Intent) {
+        val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+        val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
+        if (level < 0 || scale <= 0) return
+        val status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+        val plugged = intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0)
+        val json = JSONObject().put("battery", level * 100 / scale)
+            .put("charging", status == BatteryManager.BATTERY_STATUS_CHARGING || (status == BatteryManager.BATTERY_STATUS_FULL && plugged != 0))
+        if (intent.hasExtra(BatteryManager.EXTRA_TEMPERATURE)) json.put("temperature", intent.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) / 10.0)
+        BleManager.sendBattery(json.toString())
+    }
+    private val monitor = object : Runnable {
         override fun run() {
             if (!running) return
-
-            try {
-                BleManager.connectIfNeeded()
-            } catch (e: Exception) {
-                Log.e(TAG, "Connection monitoring error", e)
-            }
-
-            handler.postDelayed(this, CHECK_INTERVAL)
+            BleManager.connectIfNeeded()
+            handler.postDelayed(this, 5000)
         }
     }
-
-    override fun onCreate() {
-        super.onCreate()
-
-        createNotificationChannel()
-
-        Log.d(TAG, "Background BLE service created")
-    }
-
-    override fun onStartCommand(
-        intent: Intent?,
-        flags: Int,
-        startId: Int
-    ): Int {
-
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         try {
-            val notification = createNotification()
-
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                startForeground(
-                    NOTIFICATION_ID,
-                    notification,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
-                )
-            } else {
-                startForeground(NOTIFICATION_ID, notification)
-            }
-
+            val channel = "esp32_ble_connection"
+            getSystemService(NotificationManager::class.java).createNotificationChannel(NotificationChannel(channel, "ESP32 Bluetooth Connection", NotificationManager.IMPORTANCE_LOW))
+            val pending = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+            val notification = Notification.Builder(this, channel).setContentTitle("ESP32 Notifier").setContentText("Bike and desk dock connection monitoring").setSmallIcon(android.R.drawable.stat_sys_data_bluetooth).setContentIntent(pending).setOngoing(true).build()
+            if (Build.VERSION.SDK_INT >= 29) startForeground(1001, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE) else startForeground(1001, notification)
             BleManager.initialize(applicationContext)
-
-            if (!running) {
-                running = true
-
-                handler.removeCallbacks(connectionMonitor)
-                handler.post(connectionMonitor)
+            if (!registered) {
+                val filter = IntentFilter(Intent.ACTION_BATTERY_CHANGED)
+                val sticky = if (Build.VERSION.SDK_INT >= 33) registerReceiver(batteryReceiver, filter, Context.RECEIVER_EXPORTED) else registerReceiver(batteryReceiver, filter)
+                registered = true
+                sticky?.let { sendBattery(it) }
             }
-
-            Log.d(TAG, "Background BLE monitoring active")
-
-        } catch (e: Exception) {
-            Log.e(TAG, "Unable to start BLE foreground service", e)
-            stopSelf()
-        }
-
+            if (!running) { running = true; handler.post(monitor) }
+        } catch (e: Exception) { Log.e("BleConnectionService", "Service failed", e); stopSelf() }
         return START_STICKY
     }
-
-    private fun createNotificationChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
-                CHANNEL_ID,
-                "ESP32 Bluetooth Connection",
-                NotificationManager.IMPORTANCE_LOW
-            ).apply {
-                description = "Keeps the ESP32 notification display connected"
-                setShowBadge(false)
-            }
-
-            val manager =
-                getSystemService(NotificationManager::class.java)
-
-            manager.createNotificationChannel(channel)
-        }
-    }
-
-    private fun createNotification(): Notification {
-
-        val openAppIntent = Intent(this, MainActivity::class.java)
-
-        val pendingIntent = PendingIntent.getActivity(
-            this,
-            0,
-            openAppIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or
-                    PendingIntent.FLAG_IMMUTABLE
-        )
-
-        val builder =
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                Notification.Builder(this, CHANNEL_ID)
-            } else {
-                @Suppress("DEPRECATION")
-                Notification.Builder(this)
-        }
-
-        return builder
-            .setContentTitle("ESP32 Notifier")
-            .setContentText("Automatically searching and maintaining Bluetooth connection")
-            .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
-            .setContentIntent(pendingIntent)
-            .setOngoing(true)
-            .setCategory(Notification.CATEGORY_SERVICE)
-            .build()
-    }
-
-    override fun onTaskRemoved(rootIntent: Intent?) {
-        // Do not stop the BLE service when the app is removed
-        // from the recent-apps screen.
-        Log.d(TAG, "App task removed; BLE service remains active")
-        super.onTaskRemoved(rootIntent)
-    }
-
     override fun onDestroy() {
-        running = false
-        handler.removeCallbacks(connectionMonitor)
-
-        Log.d(TAG, "BLE service destroyed")
-
+        running = false; handler.removeCallbacks(monitor)
+        if (registered) { unregisterReceiver(batteryReceiver); registered = false }
         super.onDestroy()
     }
-
-    override fun onBind(intent: Intent?): IBinder? {
-        return null
-    }
+    override fun onBind(intent: Intent?): IBinder? = null
 }
